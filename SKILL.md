@@ -1,6 +1,6 @@
 ---
 name: integratest
-description: Write ASP.NET Core integration tests with the IntegraTest library (WebApplicationFactory wrapper). Use when asked to create, extend or fix integration tests in a .NET project that references IntegraTest — replacing/mocking services (NSubstitute), swapping a DbContext for InMemory/SQLite/SQL Server, seeding and asserting data via CRUD helpers, running tests in parallel, faking authentication/roles (`WithFakeAuth`, `AsUser`), stubbing outgoing HTTP calls (`WithHttpStub`), adding global before-all/after-all hooks, or using a shared SQL Server database with FluentMigrator migrations and Respawn data reset.
+description: Write ASP.NET Core integration tests with the IntegraTest library (WebApplicationFactory wrapper). Use when asked to create, extend or fix integration tests in a .NET project that references IntegraTest — replacing/mocking services (NSubstitute), swapping a DbContext for InMemory/SQLite/SQL Server, seeding and asserting data via CRUD helpers, running tests in parallel, faking authentication/roles (`WithFakeAuth`, `AsUser`), stubbing outgoing HTTP calls (`WithHttpStub`), waiting for Hangfire background jobs before asserting (`WithHangfire`, `app.Hangfire().WaitForIdleAsync()`), adding global before-all/after-all hooks, or using a shared SQL Server database with FluentMigrator migrations and Respawn data reset.
 ---
 
 # IntegraTest – agent guide
@@ -14,7 +14,7 @@ Projects:
 
 ## Prerequisites (check before writing tests)
 1. The app under test exposes its entry point: `public partial class Program;` at the end of `Program.cs`.
-2. Test project references `IntegraTest` (and `IntegraTest.SqlServer` if needed) and the app project.
+2. Test project references `IntegraTest` (and `IntegraTest.SqlServer` / `IntegraTest.Hangfire` if needed) and the app project.
 3. EF / Mvc.Testing package versions match the .NET version (10.0.x for net10.0).
 
 ## Core rules
@@ -58,6 +58,7 @@ Builder (`TestApp.For<TProgram>()`):
 - `.WithFakeAuth(replaceExistingSchemes = true)` – fake authentication; identity set per client with `client.AsUser(id, roles?, claims?, name?)` / `client.AsAnonymous()`
 - `.WithHttpStub(h => ...)` – stubs for outgoing `IHttpClientFactory` calls (can be called repeatedly; rules accumulate)
 - `.WithSqlServerDatabase<TProgram, TCtx>(db, seed?, resetBeforeStart = false)` – extension from `IntegraTest.SqlServer`
+- `.WithHangfire(o => ...)` – extension from `IntegraTest.Hangfire` (options: `Timeout`, `Storage`, `StartServer`)
 - `.With(Step)` – custom step returning `StepResult(Services, Host, AfterStart, Resource)`
 - `.BuildAsync()` → `TestApp<TProgram>`
 
@@ -66,6 +67,33 @@ App: `CreateClient()`, `Factory`, `Services`, `Mock<T>()`, `Http` (stubs + recor
 `DbAccess<TCtx>` (each call uses a fresh DI scope): `Create`, `CreateMany`, `Seed(params object[])`, `Find<T>(keys)`, `All<T>()`, `Query<T,R>(q => ...)`, `Count<T>(filter?)`, `Exists<T>(filter)`, `Update(entity)`, `Update<T>(key, mutate)`, `Delete(entity)`, `DeleteByKey<T>(keys)`, `Clear<T>()`, escape hatches `Use(ctx => ...)` and `Commit(ctx => ...)` (runs SaveChanges).
 
 DB providers: `DbProviders.InMemory`, `SqliteInMemory`, `SqliteFile`, `Custom(configure, cleanup?)`. A `DbProvider` is `string uniqueName -> DbSession`.
+
+## Extension methods (all)
+| Method | Extends | Package | Purpose |
+|---|---|---|---|
+| `WithFakeAuth(replaceExistingSchemes = true)` | `TestAppBuilder<T>` | IntegraTest | enables fake authentication handler |
+| `AsUser(userId, roles?, claims?, name?)` | `HttpClient` | IntegraTest | sets the test identity on that client (needs `WithFakeAuth`) |
+| `AsAnonymous()` | `HttpClient` | IntegraTest | removes the test identity |
+| `WithSqlServerDatabase<TProgram, TCtx>(db, seed?, resetBeforeStart = false)` | `TestAppBuilder<T>` | IntegraTest.SqlServer | uses the shared migrated SQL Server DB |
+| `WithHangfire(configure?)` | `TestAppBuilder<T>` | IntegraTest.Hangfire | per-app Hangfire storage, job tracking, no auto-retry |
+| `Hangfire()` | `TestApp<T>` | IntegraTest.Hangfire | returns `HangfireTestHarness` for waiting/asserting on jobs |
+
+All other `With*` methods (`WithEnvironment`, `WithSetting`, `WithService*`, `WithMock`, `WithDatabase`, `WithInMemoryDatabase`, `WithSqliteDatabase`, `WithHttpStub`, `With`) are instance methods of `TestAppBuilder<T>` (see cheat sheet).
+
+## Hangfire jobs (IntegraTest.Hangfire)
+```csharp
+await using var app = await Base.WithInMemoryDatabase<AppDb>().WithHangfire().BuildAsync();
+
+await app.CreateClient().PostAsync("/todos/1/shout", null);   // endpoint enqueues via IBackgroundJobClient
+await app.Hangfire().WaitForIdleAsync();                      // wait for ALL jobs (incl. nested/continuations)
+
+Assert.Equal("KUP MLEKO", (await app.Db<AppDb>().All<Todo>()).Single().Title);       // data updated by the job
+Assert.Single(app.Hangfire().Find<ITodoJobs>(x => x.Shout(1)), j => j.IsSucceeded);   // job ran with these args
+```
+- `WithHangfire(o => ...)`: `o.Timeout` (default 10 s), `o.Storage = () => JobStorage` (default: own `InMemoryStorage` per app, disposed with the app), `o.StartServer = true` (only if the app does not call `AddHangfireServer` itself, otherwise two servers run).
+- `app.Hangfire()`: `WaitForIdleAsync(timeout?, ct)`, `Jobs` / `Succeeded` / `Failed` (`HangfireJob`: `Id`, `State`, `Job`, `Error`, `IsSucceeded`, `IsFailed`), `Find<T>(x => x.Method(args))` (sync and `Task` overloads; matches type, method and serialized args, any state).
+- A failed job makes `WaitForIdleAsync` throw `HangfireJobFailedException` immediately (message has job, args, stack trace); timeout throws `TimeoutException` listing job states. Auto-retry is disabled in tests (a `[AutomaticRetry]` attribute on the method still applies). Hangfire logs are silenced (static logger would break after the first app is disposed).
+- Requires injected `IBackgroundJobClient`; static `BackgroundJob.*` / `RecurringJob.*` use global state and are not isolated. `Scheduled` (delayed) jobs are ignored by `WaitForIdleAsync`.
 
 ## Fake authentication
 ```csharp
@@ -122,6 +150,7 @@ await using var app = await Base.WithSqlServerDatabase<Program, AppDb>(Setup.Db)
 - Production-like SQL / migrations: SQL Server via `IntegraTest.SqlServer`, or `DbProviders.Custom(o => o.UseNpgsql(...), cleanup)` for others.
 
 ## Which feature for which need
+- Endpoint enqueues a Hangfire job and the test must assert its effect → `WithHangfire()` + `await app.Hangfire().WaitForIdleAsync()` before asserting.
 - Endpoint behind `[Authorize]` / roles / claims → `WithFakeAuth()` + `AsUser(...)`.
 - App calls an external API through `IHttpClientFactory` → `WithHttpStub`; assert with `app.Http.Calls(...)`.
 - App depends on an internal service you want to control or verify → `WithMock<T>` (NSubstitute) or `WithService<T, TFake>`.
@@ -135,6 +164,8 @@ await using var app = await Base.WithSqlServerDatabase<Program, AppDb>(Setup.Db)
 - Calling `AsUser` without `WithFakeAuth()` on the builder → requests stay anonymous/401.
 - Expecting stubs for `new HttpClient()` → only `IHttpClientFactory` clients are intercepted.
 - Using `resetBeforeStart`/`ResetAsync` in parallel test classes on the shared SQL Server DB → tests wipe each other's data.
+- Asserting on job effects right after the HTTP call without `WaitForIdleAsync()` → race with the Hangfire server.
+- `WithHangfire(o => o.StartServer = true)` in an app that already has `AddHangfireServer` → two servers.
 - Reusing a mock across tests (static) → leaked calls/`Received` counts; always `WithMock` per app.
 - `OnEnd` relies on `ProcessExit`; it is not guaranteed if the process is killed.
 
