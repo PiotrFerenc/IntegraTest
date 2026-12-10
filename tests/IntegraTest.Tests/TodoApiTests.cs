@@ -23,7 +23,8 @@ public class TodoApiTests
 {
     // Bazowa konfiguracja jest niemutowalna – bezpiecznie współdzielona przez równoległe testy.
     private static readonly TestAppBuilder<Program> Base = TestApp.For<Program>()
-        .WithService<IClock, FakeClock>(Microsoft.Extensions.DependencyInjection.ServiceLifetime.Singleton);
+        .WithService<IClock, FakeClock>(Microsoft.Extensions.DependencyInjection.ServiceLifetime.Singleton)
+        .WithHangfire();
 
     public static IEnumerable<object[]> Providers => new[]
     {
@@ -69,6 +70,7 @@ public class TodoApiTests
         await using var app = await TestApp.For<Program>()
             .WithMock<IClock>(c => c.Now.Returns(new DateTime(2040, 2, 2)))
             .WithInMemoryDatabase<AppDb>()
+            .WithHangfire()
             .BuildAsync();
 
         await app.CreateClient().PostAsJsonAsync("/todos", new TodoDto("m"));

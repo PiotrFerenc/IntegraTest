@@ -7,7 +7,7 @@ namespace IntegraTest.Tests;
 public class FakeAuthTests
 {
     private static readonly TestAppBuilder<Program> Base = TestApp.For<Program>()
-        .WithFakeAuth().WithInMemoryDatabase<AppDb>();
+        .WithFakeAuth().WithInMemoryDatabase<AppDb>().WithHangfire();
 
     [Fact]
     public async Task Anonymous_gets_401()
@@ -38,7 +38,7 @@ public class FakeAuthTests
 
 public class HttpStubTests
 {
-    private static readonly TestAppBuilder<Program> Base = TestApp.For<Program>().WithInMemoryDatabase<AppDb>();
+    private static readonly TestAppBuilder<Program> Base = TestApp.For<Program>().WithInMemoryDatabase<AppDb>().WithHangfire();
 
     [Fact]
     public async Task Stubs_outgoing_get_and_records_calls()

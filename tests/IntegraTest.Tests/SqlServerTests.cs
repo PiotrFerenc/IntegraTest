@@ -54,7 +54,7 @@ internal static class SqlServerSetup
 
 public class SqlServerTests
 {
-    private static readonly TestAppBuilder<Program> Base = TestApp.For<Program>();
+    private static readonly TestAppBuilder<Program> Base = TestApp.For<Program>().WithHangfire();
 
     [SqlServerFact]
     public async Task Uses_shared_migrated_database()
@@ -105,7 +105,6 @@ public class SqlServerTests
         // DbContext -> prawdziwy SQL Server (wspólna baza z migracjami), Hangfire -> InMemoryStorage.
         await using var app = await Base
             .WithSqlServerDatabase<Program, AppDb>(SqlServerSetup.Db!)
-            .WithHangfire()
             .BuildAsync();
 
         Assert.IsType<InMemoryStorage>(app.Services.GetRequiredService<JobStorage>());
