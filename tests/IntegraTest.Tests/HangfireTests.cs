@@ -1,5 +1,6 @@
 using System.Net.Http.Json;
 using IntegraTest;
+using Microsoft.Extensions.DependencyInjection;
 
 namespace IntegraTest.Tests;
 
@@ -22,6 +23,37 @@ public class HangfireTests
 
         Assert.Equal("KUP MLEKO", (await app.Db<AppDb>().All<Todo>()).Single().Title);
         Assert.Single(app.Hangfire().Find<ITodoJobs>(x => x.Shout(id)), j => j.IsSucceeded);
+    }
+
+    private sealed class CountingProbe : IHangfireConfigProbe
+    {
+        public int Calls;
+        public void Called() => Interlocked.Increment(ref Calls);
+    }
+
+    [Fact]
+    public async Task App_hangfire_configuration_callback_is_not_executed()
+    {
+        // Callback AddHangfire(c => c.UseSqlServerStorage(cs z appsettings)) nie może się wykonać (łączyłby się z bazą z appsettings).
+        var probe = new CountingProbe();
+        await using var app = await Base.ConfigureServices(s => s.AddSingleton<IHangfireConfigProbe>(probe)).BuildAsync();
+        await app.CreateClient().PostAsync("/todos/1/shout", null);
+        await app.Hangfire().WaitForIdleAsync();
+
+        Assert.Equal(0, probe.Calls);
+    }
+
+    [Fact]
+    public async Task Without_WithHangfire_the_app_callback_runs()   // kontrola: probe faktycznie wykrywa callback
+    {
+        var probe = new CountingProbe();
+        await using var app = await TestApp.For<Program>()
+            .WithInMemoryDatabase<AppDb>()
+            .ConfigureServices(s => s.AddSingleton<IHangfireConfigProbe>(probe))
+            .BuildAsync();
+        await app.CreateClient().GetAsync("/todos");
+
+        Assert.True(probe.Calls > 0);
     }
 
     [Fact]

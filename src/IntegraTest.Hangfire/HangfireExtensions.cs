@@ -44,6 +44,13 @@ public static class HangfireExtensions
             return new(
                 Services: s =>
                 {
+                    // Callback z AddHangfire(c => c.UseSqlServerStorage(...)) siedzi w fabryce IGlobalConfiguration
+                    // i odpala się przy pierwszym jej użyciu (np. start serwera) – łączyłby się z bazą z appsettings.
+                    // Podmieniamy go na konfigurację bez callbacka aplikacji, ze storage z testu.
+                    s.RemoveAll<IGlobalConfiguration>().AddSingleton<IGlobalConfiguration>(sp =>
+                        GlobalConfiguration.Configuration.UseStorage(storage));
+                    s.RemoveAll<JobActivator>().AddSingleton<JobActivator>(sp =>
+                        new DiJobActivator(sp.GetRequiredService<IServiceScopeFactory>()));
                     s.RemoveAll<JobStorage>().AddSingleton(storage);
                     s.RemoveAll<IJobFilterProvider>().AddSingleton<IJobFilterProvider>(new TestFilterProvider(tracker));
                     s.RemoveAll<HangfireTestHarness>().AddSingleton(harness);
@@ -56,6 +63,19 @@ public static class HangfireExtensions
     /// <summary>Joby Hangfire aplikacji (wymaga <c>WithHangfire</c>).</summary>
     public static HangfireTestHarness Hangfire<T>(this TestApp<T> app) where T : class =>
         app.Services.GetRequiredService<HangfireTestHarness>();
+
+    /// <summary>Aktywator jobów z DI aplikacji (scope na job) – odpowiednik wewnętrznego aktywatora Hangfire.AspNetCore.</summary>
+    private sealed class DiJobActivator(IServiceScopeFactory scopes) : JobActivator
+    {
+        public override JobActivatorScope BeginScope(JobActivatorContext context) => new Scope(scopes.CreateScope());
+
+        private sealed class Scope(IServiceScope scope) : JobActivatorScope
+        {
+            public override object Resolve(Type type) =>
+                ActivatorUtilities.GetServiceOrCreateInstance(scope.ServiceProvider, type);
+            public override void DisposeScope() => scope.Dispose();
+        }
+    }
 
     private sealed class DisposeAdapter(IDisposable inner) : IAsyncDisposable
     {

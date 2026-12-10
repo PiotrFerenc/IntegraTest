@@ -562,6 +562,7 @@ Assert.Single(app.Hangfire().Find<ITodoJobs>(x => x.Shout(1)), j => j.IsSucceede
 ```
 
 Co robi `WithHangfire`:
+- **nie wykonuje callbacka `AddHangfire(...)` aplikacji** (np. `UseSqlServerStorage(cs z appsettings)`), więc Hangfire nigdy nie łączy się z bazą z appsettings; joby są aktywowane z DI aplikacji,
 - podmienia `JobStorage` na osobny `InMemoryStorage` **per aplikacja** (bezpieczne przy testach równoległych); własny storage: `.WithHangfire(o => o.Storage = () => ...)`,
 - śledzi wszystkie joby utworzone w aplikacji, także te kolejkowane przez inne joby i continuations,
 - wyłącza automatyczne ponowienia, więc błąd joba widać od razu (atrybut `[AutomaticRetry]` na metodzie nadal działa),

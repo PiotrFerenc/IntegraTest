@@ -6,7 +6,12 @@ var builder = WebApplication.CreateBuilder(args);
 builder.Services.AddDbContext<AppDb>(o =>
     o.UseSqlServer(builder.Configuration.GetConnectionString("Default") ?? "Server=.;Database=prod;"));
 builder.Services.AddSingleton<IClock, SystemClock>();
-builder.Services.AddHangfire(c => c.UseInMemoryStorage());
+// Odpowiednik AddHangfire(c => c.UseSqlServerStorage(cs z appsettings)): callback z konfiguracją storage aplikacji.
+builder.Services.AddHangfire((sp, c) =>
+{
+    sp.GetService<IHangfireConfigProbe>()?.Called();
+    c.UseInMemoryStorage();
+});
 builder.Services.AddHangfireServer();
 builder.Services.AddScoped<ITodoJobs, TodoJobs>();
 builder.Services.AddHttpClient();
@@ -59,6 +64,9 @@ public class Todo { public int Id { get; set; } public string Title { get; set; 
 public class AppDb(DbContextOptions<AppDb> o) : DbContext(o) { public DbSet<Todo> Todos => Set<Todo>(); }
 public interface IClock { DateTime Now { get; } }
 public class SystemClock : IClock { public DateTime Now => DateTime.UtcNow; }
+
+/// <summary>Pozwala testom sprawdzić, czy callback AddHangfire aplikacji został wykonany.</summary>
+public interface IHangfireConfigProbe { void Called(); }
 
 public interface ITodoJobs { Task Shout(int id); Task Explode(int id); }
 public class TodoJobs(AppDb db) : ITodoJobs
