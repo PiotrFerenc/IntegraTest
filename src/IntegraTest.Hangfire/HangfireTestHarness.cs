@@ -63,12 +63,22 @@ public sealed class HangfireTestHarness
             if (jobs.All(j => j.State is "Succeeded" or "Deleted" or "Scheduled")) return;
 
             if (DateTime.UtcNow - started > limit)
+            {
+                var diagnostics = await DiagnosticsAsync();
                 throw new TimeoutException(
                     $"IntegraTest: joby Hangfire nie zakończyły się w {limit.TotalSeconds:0.#}s " +
-                    "(czy w aplikacji działa serwer Hangfire?). Stan:\n" + string.Join("\n", jobs) + "\n" + Diagnostics());
+                    "(czy w aplikacji działa serwer Hangfire?). Stan:\n" + string.Join("\n", jobs) + "\n" + diagnostics);
+            }
 
             await Task.Delay(10, ct);
         }
+    }
+
+    /// <summary>Diagnostyka z limitem 2 s – przy własnym, wolnym lub niedostępnym storage nie opóźnia komunikatu o timeoucie.</summary>
+    private async Task<string> DiagnosticsAsync()
+    {
+        try { return await Task.Run(Diagnostics).WaitAsync(TimeSpan.FromSeconds(2)); }
+        catch (TimeoutException) { return "Diagnostyka storage nie odpowiedziała w 2 s."; }
     }
 
     /// <summary>Stan serwerów i kolejek w storage – pomaga ustalić, czy worker w ogóle działa.</summary>

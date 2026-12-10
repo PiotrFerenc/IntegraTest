@@ -3,6 +3,7 @@ using Hangfire.InMemory;
 using Hangfire.Common;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.DependencyInjection.Extensions;
+using Microsoft.Extensions.Hosting;
 
 namespace IntegraTest;
 
@@ -19,6 +20,13 @@ public sealed class HangfireTestOptions
     /// (<c>AddHangfireServer</c>) – inaczej uruchomią się dwa serwery.
     /// </summary>
     public bool StartServer { get; set; }
+
+    /// <summary>
+    /// Konfiguracja globalna Hangfire w testach (serializer, filtry, <c>UseRecommendedSerializerSettings</c>...).
+    /// Callback <c>AddHangfire(...)</c> aplikacji NIE jest wykonywany (zwykle wybiera storage z appsettings), więc ustawienia,
+    /// które mają obowiązywać także w testach, podaj tutaj. Nie wywołuj tu <c>UseStorage</c> – storage to <see cref="Storage"/>.
+    /// </summary>
+    public Action<IGlobalConfiguration>? Configure { get; set; }
 }
 
 public static class HangfireExtensions
@@ -46,19 +54,25 @@ public static class HangfireExtensions
                 {
                     // Callback z AddHangfire(c => c.UseSqlServerStorage(...)) siedzi w fabryce IGlobalConfiguration
                     // i odpala się przy pierwszym jej użyciu (np. start serwera) – łączyłby się z bazą z appsettings.
-                    // Podmieniamy go na konfigurację bez callbacka aplikacji, ze storage z testu.
-                    s.RemoveAll<IGlobalConfiguration>().AddSingleton<IGlobalConfiguration>(sp =>
-                        GlobalConfiguration.Configuration.UseStorage(storage));
-                    s.RemoveAll<JobActivator>().AddSingleton<JobActivator>(sp =>
-                        new DiJobActivator(sp.GetRequiredService<IServiceScopeFactory>()));
-                    // Fabryka (a nie instancja): hosted service serwera rozwiązuje JobStorage tuż przed `new BackgroundJobServer`,
-                    // którego konstruktor pobiera logger ze STATYCZNEGO LogProvider. Inna (już zwolniona) aplikacja w procesie
-                    // mogła tam zostawić AspNetCoreLogProvider z martwym LoggerFactory -> ObjectDisposedException, serwer
-                    // nie powstaje, a job zostaje w Enqueued. Wyciszamy logger dokładnie w tym momencie.
+                    // Podmieniamy go na konfigurację bez callbacka aplikacji (własne ustawienia: options.Configure).
+                    // Celowo bez UseStorage: nie ruszamy globalnego JobStorage.Current (stan współdzielony między
+                    // równoległymi aplikacjami); storage tej aplikacji jest zarejestrowany w DI poniżej.
+                    s.RemoveAll<IGlobalConfiguration>().AddSingleton<IGlobalConfiguration>(_ =>
+                    {
+                        var configuration = GlobalConfiguration.Configuration;
+                        options.Configure?.Invoke(configuration);
+                        return configuration;
+                    });
+                    // Aktywator z DI aplikacji, chyba że aplikacja zarejestrowała własny JobActivator (np. Autofac) – wtedy go zostawiamy.
+                    // (AddHangfire sam rejestruje JobActivator w DI jako odczyt statycznego JobActivator.Current – to podmieniamy.)
+                    if (!s.Any(d => d.ServiceType == typeof(JobActivator) && !IsRegisteredByHangfire(d)))
+                        s.RemoveAll<JobActivator>().AddSingleton<JobActivator>(sp => new DiJobActivator(sp.GetRequiredService<IServiceScopeFactory>()));
+                    // Fabryka (a nie instancja): wyciszamy statyczny logger Hangfire przy rozwiązaniu JobStorage.
                     s.RemoveAll<JobStorage>().AddSingleton<JobStorage>(_ => { QuietLogProvider.Apply(); return storage; });
                     s.RemoveAll<IJobFilterProvider>().AddSingleton<IJobFilterProvider>(new TestFilterProvider(tracker));
                     s.RemoveAll<HangfireTestHarness>().AddSingleton(harness);
                     if (options.StartServer) s.AddHangfireServer();
+                    MuteLoggerAroundServerStart(s);
                 },
                 AfterStart: _ => { QuietLogProvider.Apply(); return Task.CompletedTask; },
                 Resource: options.Storage is null && storage is IDisposable d ? new DisposeAdapter(d) : null);
@@ -67,6 +81,64 @@ public static class HangfireExtensions
     /// <summary>Joby Hangfire aplikacji (wymaga <c>WithHangfire</c>).</summary>
     public static HangfireTestHarness Hangfire<T>(this TestApp<T> app) where T : class =>
         app.Services.GetRequiredService<HangfireTestHarness>();
+
+    /// <summary>
+    /// Konstruktor <c>BackgroundJobServer</c> pobiera logger ze STATYCZNEGO <c>LogProvider</c>. Inna (już zwolniona) aplikacja
+    /// w procesie mogła tam zostawić AspNetCoreLogProvider z martwym LoggerFactory -> ObjectDisposedException, serwer
+    /// nie powstaje, a job zostaje w Enqueued. Samo wyciszenie przy rozwiązaniu JobStorage nie wystarcza (storage bywa
+    /// rozwiązany dużo wcześniej), więc wyciszamy tuż przed utworzeniem hosted service serwera i przed jego startem.
+    /// </summary>
+    private static void MuteLoggerAroundServerStart(IServiceCollection s)
+    {
+        for (var i = 0; i < s.Count; i++)
+        {
+            var d = s[i];
+            if (d.ServiceType != typeof(IHostedService) || d.ImplementationInstance is not null) continue;
+
+            Func<IServiceProvider, object>? create = d.ImplementationFactory;
+            if (create is null && d.ImplementationType is { } type)
+                create = sp => ActivatorUtilities.CreateInstance(sp, type);
+            if (create is null) continue;
+
+            var inner = create;
+            s[i] = ServiceDescriptor.Describe(typeof(IHostedService), sp =>
+            {
+                QuietLogProvider.Apply();
+                var instance = inner(sp);
+                return instance is IHostedService h && instance.GetType().Name.Contains("BackgroundJobServer")
+                    ? new MutingHostedService(h)
+                    : instance;
+            }, d.Lifetime);
+        }
+    }
+
+    private static bool IsRegisteredByHangfire(ServiceDescriptor d)
+    {
+        var assembly = d.ImplementationInstance?.GetType().Assembly
+            ?? d.ImplementationType?.Assembly
+            ?? d.ImplementationFactory?.Method.DeclaringType?.Assembly;
+        return assembly?.GetName().Name?.StartsWith("Hangfire", StringComparison.Ordinal) == true;
+    }
+
+    private sealed class MutingHostedService(IHostedService inner) : IHostedService, IDisposable, IAsyncDisposable
+    {
+        public Task StartAsync(CancellationToken cancellationToken)
+        {
+            QuietLogProvider.Apply();
+            return inner.StartAsync(cancellationToken);
+        }
+
+        public Task StopAsync(CancellationToken cancellationToken) => inner.StopAsync(cancellationToken);
+
+        public void Dispose() => (inner as IDisposable)?.Dispose();
+
+        public ValueTask DisposeAsync()
+        {
+            if (inner is IAsyncDisposable a) return a.DisposeAsync();
+            (inner as IDisposable)?.Dispose();
+            return ValueTask.CompletedTask;
+        }
+    }
 
     /// <summary>Aktywator jobów z DI aplikacji (scope na job) – odpowiednik wewnętrznego aktywatora Hangfire.AspNetCore.</summary>
     private sealed class DiJobActivator(IServiceScopeFactory scopes) : JobActivator

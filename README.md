@@ -564,11 +564,13 @@ Assert.Single(app.Hangfire().Find<ITodoJobs>(x => x.Shout(1)), j => j.IsSucceede
 ```
 
 Co robi `WithHangfire`:
-- **nie wykonuje callbacka `AddHangfire(...)` aplikacji** (np. `UseSqlServerStorage(cs z appsettings)`), więc Hangfire nigdy nie łączy się z bazą z appsettings; joby są aktywowane z DI aplikacji,
+- **nie wykonuje callbacka `AddHangfire(...)` aplikacji** (np. `UseSqlServerStorage(cs z appsettings)`), więc Hangfire nigdy nie łączy się z bazą z appsettings. To też oznacza, że inne ustawienia z tego callbacka (serializer, filtry, `UseRecommendedSerializerSettings`) w testach **nie obowiązują** – jeśli mają, podaj je w `.WithHangfire(o => o.Configure = c => c.UseRecommendedSerializerSettings().UseFilter(...))` (nie wywołuj tam `UseStorage`),
+- nie ustawia globalnego `JobStorage.Current` (stan współdzielony między równoległymi aplikacjami); storage jest tylko w DI aplikacji,
+- joby są aktywowane z DI aplikacji (scope na job); własny `JobActivator` zarejestrowany przez aplikację (np. Autofac) zostaje,
 - podmienia `JobStorage` na osobny `InMemoryStorage` **per aplikacja** (bezpieczne przy testach równoległych); własny storage: `.WithHangfire(o => o.Storage = () => ...)`,
 - śledzi wszystkie joby utworzone w aplikacji, także te kolejkowane przez inne joby i continuations,
 - wyłącza automatyczne ponowienia, więc błąd joba widać od razu (atrybut `[AutomaticRetry]` na metodzie nadal działa),
-- wycisza logi Hangfire (jego logger jest statyczny i po zwolnieniu pierwszej aplikacji psułby kolejne); robi to tuż przed startem serwera Hangfire.
+- wycisza logi Hangfire (jego logger jest statyczny i po zwolnieniu pierwszej aplikacji psułby kolejne); robi to przy rozwiązaniu `JobStorage` oraz tuż przed utworzeniem i startem hosted service serwera Hangfire,
 
 `app.Hangfire()`:
 - `WaitForIdleAsync(timeout?)` – czeka, aż każdy job osiągnie stan końcowy. Gdy job się nie powiódł, rzuca `HangfireJobFailedException` z typem, metodą, argumentami i stack trace'em. Po przekroczeniu czasu (domyślnie 10 s) rzuca `TimeoutException` ze stanem jobów oraz diagnostyką storage: liczbą serwerów (z liczbą workerów i heartbeatem), długością kolejek i stanem puli wątków.
@@ -602,14 +604,15 @@ Storage Hangfire w SQL Server w testach jest potrzebny tylko, gdy sprawdzasz zac
 
 Uwagi:
 - Serwer Hangfire musi działać w aplikacji (`AddHangfireServer`). Jeśli aplikacja go nie rejestruje, użyj `.WithHangfire(o => o.StartServer = true)`.
-- Wymagane jest wstrzykiwane `IBackgroundJobClient`; statyczne `BackgroundJob.*` / `RecurringJob.*` używają stanu globalnego i nie są izolowane.
+- Wymagane jest wstrzykiwane `IBackgroundJobClient`; statyczne `BackgroundJob.*` / `RecurringJob.*` używają globalnego `JobStorage.Current`, którego `WithHangfire` nie ustawia, więc w testach nie działają (rzucą `JobStorage.Current ... has not been initialized`) albo trafią do cudzego storage.
 - Joby w stanie `Scheduled` (opóźnione) są pomijane przez `WaitForIdleAsync`.
 - Logger Hangfire jest **statyczny**. Aplikacja z `AddHangfire`, zbudowana **bez** `WithHangfire`, zostawia w nim swój `LoggerFactory`,
   który po jej zwolnieniu jest martwy. Wtedy serwer Hangfire w innym, równoległym teście nie może się utworzyć
   (`ObjectDisposedException: LoggerFactory` w `BackgroundJobServer..ctor`), a job zostaje w `Enqueued`.
-  `WithHangfire` wycisza logger tuż przed startem serwera, ale najpewniej dodaj `WithHangfire()` do bazowego buildera
-  **wszystkich** testów aplikacji, która używa Hangfire. Timeout `WaitForIdleAsync` wypisuje liczbę serwerów w storage
-  (`Serwery w storage: 0` = serwer się nie uruchomił).
+  `WithHangfire` wycisza logger tuż przed utworzeniem i startem serwera, ale najpewniej dodaj `WithHangfire()` do bazowego buildera
+  **wszystkich** testów aplikacji, która używa Hangfire. Jeśli celowo budujesz taką aplikację bez `WithHangfire` (jak test kontrolny w repozytorium),
+  po jej zwolnieniu przywróć wyciszony logger albo uruchom taki test osobno. Timeout `WaitForIdleAsync` wypisuje liczbę serwerów w storage
+  (`Serwery w storage: 0` = serwer się nie uruchomił); diagnostyka ma limit 2 s, więc wolny lub niedostępny własny storage nie opóźnia komunikatu.
 
 ## 16. Uwagi i ograniczenia
 

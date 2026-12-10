@@ -121,7 +121,7 @@ public class SqlServerTests
         // dane są naprawdę w SQL Server, a nie w pamięci
         await using var conn = new SqlConnection(SqlServerSetup.Db!.ConnectionString);
         await conn.OpenAsync();
-        var cmd = new SqlCommand("SELECT Title FROM Todos WHERE Id = @id", conn);
+        await using var cmd = new SqlCommand("SELECT Title FROM Todos WHERE Id = @id", conn);
         cmd.Parameters.AddWithValue("@id", todo.Id);
         Assert.Equal(title.ToUpperInvariant(), (string?)await cmd.ExecuteScalarAsync());
     }
