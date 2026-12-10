@@ -11,6 +11,7 @@ Mała biblioteka do testów integracyjnych ASP.NET Core oparta na `WebApplicatio
 - uwierzytelnianie w testach (`WithFakeAuth`, `client.AsUser(...)`)
 - stuby wychodzących żądań HTTP (`WithHttpStub`)
 - reset danych w bazie SQL Server (Respawn)
+- oczekiwanie na joby Hangfire i asercje na ich wyniku (`IntegraTest.Hangfire`)
 
 Target: `net10.0`. Rdzeń nie zależy od frameworka testowego (przykłady używają xUnit).
 
@@ -29,7 +30,8 @@ Target: `net10.0`. Rdzeń nie zależy od frameworka testowego (przykłady używa
 12. [Ściąga API](#12-ściąga-api)
 13. [Uwierzytelnianie w testach](#13-uwierzytelnianie-w-testach)
 14. [Stuby wychodzących żądań HTTP](#14-stuby-wychodzących-żądań-http)
-15. [Uwagi i ograniczenia](#15-uwagi-i-ograniczenia)
+15. [Joby Hangfire](#15-joby-hangfire)
+16. [Uwagi i ograniczenia](#16-uwagi-i-ograniczenia)
 
 ---
 
@@ -540,7 +542,42 @@ Zasady dopasowania:
 - Wzorzec zakończony `*` dopasowuje prefiks.
 - Nie obejmuje klientów tworzonych przez `new HttpClient()`.
 
-## 15. Uwagi i ograniczenia
+## 15. Joby Hangfire
+
+Pakiet `IntegraTest.Hangfire` (`dotnet add tests/MyTests reference src/IntegraTest.Hangfire`). Gdy endpoint kolejkuje
+job przez `IBackgroundJobClient`, test czeka na jego wykonanie i dopiero potem sprawdza efekt:
+
+```csharp
+await using var app = await TestApp.For<Program>()
+    .WithInMemoryDatabase<AppDb>()
+    .WithHangfire()
+    .BuildAsync();
+
+await app.CreateClient().PostAsync("/todos/1/shout", null);
+
+await app.Hangfire().WaitForIdleAsync();               // czeka na wszystkie joby; błąd joba = wyjątek
+
+Assert.Equal("KUP MLEKO", (await app.Db<AppDb>().All<Todo>()).Single().Title);   // dane zaktualizowane przez job
+Assert.Single(app.Hangfire().Find<ITodoJobs>(x => x.Shout(1)), j => j.IsSucceeded); // job wywołany z tymi argumentami
+```
+
+Co robi `WithHangfire`:
+- podmienia `JobStorage` na osobny `InMemoryStorage` **per aplikacja** (bezpieczne przy testach równoległych); własny storage: `.WithHangfire(o => o.Storage = () => ...)`,
+- śledzi wszystkie joby utworzone w aplikacji, także te kolejkowane przez inne joby i continuations,
+- wyłącza automatyczne ponowienia, więc błąd joba widać od razu (atrybut `[AutomaticRetry]` na metodzie nadal działa),
+- wycisza logi Hangfire (jego logger jest statyczny i po zwolnieniu pierwszej aplikacji psułby kolejne).
+
+`app.Hangfire()`:
+- `WaitForIdleAsync(timeout?)` – czeka, aż każdy job osiągnie stan końcowy. Gdy job się nie powiódł, rzuca `HangfireJobFailedException` z typem, metodą, argumentami i stack trace'em. Po przekroczeniu czasu (domyślnie 10 s) rzuca `TimeoutException` ze stanem jobów.
+- `Jobs`, `Succeeded`, `Failed` – lista jobów z aktualnym stanem.
+- `Find<T>(x => x.Method(args))` – joby danej metody z danymi argumentami (dowolny stan).
+
+Uwagi:
+- Serwer Hangfire musi działać w aplikacji (`AddHangfireServer`). Jeśli aplikacja go nie rejestruje, użyj `.WithHangfire(o => o.StartServer = true)`.
+- Wymagane jest wstrzykiwane `IBackgroundJobClient`; statyczne `BackgroundJob.*` / `RecurringJob.*` używają stanu globalnego i nie są izolowane.
+- Joby w stanie `Scheduled` (opóźnione) są pomijane przez `WaitForIdleAsync`.
+
+## 16. Uwagi i ograniczenia
 
 - Akcja `OnEnd` opiera się na `ProcessExit` (xUnit v2 nie ma fixture'a na poziomie assembly).
 - `EnsureCreated` nie stosuje migracji – użyj `ensureCreated: false` + `MigrateAsync()` w seedzie.
