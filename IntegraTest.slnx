@@ -3,6 +3,7 @@
     <Project Path="samples/SampleApi/SampleApi.csproj" />
   </Folder>
   <Folder Name="/src/">
+    <Project Path="src/IntegraTest.Hangfire/IntegraTest.Hangfire.csproj" />
     <Project Path="src/IntegraTest.SqlServer/IntegraTest.SqlServer.csproj" />
     <Project Path="src/IntegraTest/IntegraTest.csproj" />
   </Folder>

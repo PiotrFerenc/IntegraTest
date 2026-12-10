@@ -23,6 +23,7 @@
     <ProjectReference Include="..\..\src\IntegraTest\IntegraTest.csproj" />
     <ProjectReference Include="..\..\samples\SampleApi\SampleApi.csproj" />
     <ProjectReference Include="..\..\src\IntegraTest.SqlServer\IntegraTest.SqlServer.csproj" />
+    <ProjectReference Include="..\..\src\IntegraTest.Hangfire\IntegraTest.Hangfire.csproj" />
   </ItemGroup>
 
 </Project>

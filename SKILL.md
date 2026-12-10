@@ -9,6 +9,7 @@ Library for ASP.NET Core integration tests on top of `WebApplicationFactory`. Ta
 
 Projects:
 - `IntegraTest` – core (`TestApp`, `TestAppBuilder`, `DbAccess`, `DbProviders`, `TestSession`, NSubstitute `WithMock`, `WithFakeAuth`/`AsUser`, `WithHttpStub`).
+- `IntegraTest.Hangfire` – `.WithHangfire()` (per-app in-memory storage, job tracking, no auto-retry); `await app.Hangfire().WaitForIdleAsync()` waits for all jobs enqueued via `IBackgroundJobClient` and throws `HangfireJobFailedException` on failure; `app.Hangfire().Find<T>(x => x.M(args))`, `.Jobs/.Succeeded/.Failed`. Needs injected `IBackgroundJobClient` (not static `BackgroundJob`), server must run in the app (`o.StartServer = true` if it doesn't).
 - `IntegraTest.SqlServer` – shared SQL Server database created once + FluentMigrator migrations + Respawn reset (`SqlServerTestDatabase`, `WithSqlServerDatabase`).
 
 ## Prerequisites (check before writing tests)
