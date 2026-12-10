@@ -577,6 +577,12 @@ Uwagi:
 - Serwer Hangfire musi działać w aplikacji (`AddHangfireServer`). Jeśli aplikacja go nie rejestruje, użyj `.WithHangfire(o => o.StartServer = true)`.
 - Wymagane jest wstrzykiwane `IBackgroundJobClient`; statyczne `BackgroundJob.*` / `RecurringJob.*` używają stanu globalnego i nie są izolowane.
 - Joby w stanie `Scheduled` (opóźnione) są pomijane przez `WaitForIdleAsync`.
+- Logger Hangfire jest **statyczny**. Aplikacja z `AddHangfire`, zbudowana **bez** `WithHangfire`, zostawia w nim swój `LoggerFactory`,
+  który po jej zwolnieniu jest martwy. Wtedy serwer Hangfire w innym, równoległym teście nie może się utworzyć
+  (`ObjectDisposedException: LoggerFactory` w `BackgroundJobServer..ctor`), a job zostaje w `Enqueued`.
+  `WithHangfire` wycisza logger tuż przed startem serwera, ale najpewniej dodaj `WithHangfire()` do bazowego buildera
+  **wszystkich** testów aplikacji, która używa Hangfire. Timeout `WaitForIdleAsync` wypisuje liczbę serwerów w storage
+  (`Serwery w storage: 0` = serwer się nie uruchomił).
 
 ## 16. Uwagi i ograniczenia
 

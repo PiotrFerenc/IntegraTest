@@ -65,10 +65,28 @@ public sealed class HangfireTestHarness
             if (DateTime.UtcNow - started > limit)
                 throw new TimeoutException(
                     $"IntegraTest: joby Hangfire nie zakończyły się w {limit.TotalSeconds:0.#}s " +
-                    "(czy w aplikacji działa serwer Hangfire?). Stan:\n" + string.Join("\n", jobs));
+                    "(czy w aplikacji działa serwer Hangfire?). Stan:\n" + string.Join("\n", jobs) + "\n" + Diagnostics());
 
             await Task.Delay(10, ct);
         }
+    }
+
+    /// <summary>Stan serwerów i kolejek w storage – pomaga ustalić, czy worker w ogóle działa.</summary>
+    private string Diagnostics()
+    {
+        try
+        {
+            var api = _storage.GetMonitoringApi();
+            var servers = api.Servers();
+            var now = DateTime.UtcNow;
+            return $"Serwery w storage: {servers.Count}" +
+                string.Concat(servers.Select(s =>
+                    $"\n  - workers={s.WorkersCount}, queues=[{string.Join(",", s.Queues)}], " +
+                    $"start={now - s.StartedAt:g} temu, heartbeat={(s.Heartbeat is { } h ? (now - h).ToString("g") + " temu" : "brak")}")) +
+                string.Concat(api.Queues().Select(q => $"\n  kolejka {q.Name}: długość={q.Length}, pobrane={q.Fetched}")) +
+                $"\n  wątki puli={ThreadPool.ThreadCount}, oczekujące zadania={ThreadPool.PendingWorkItemCount}";
+        }
+        catch (Exception e) { return "Diagnostyka niedostępna: " + e.GetType().Name + ": " + e.Message; }
     }
 
     private IReadOnlyList<HangfireJob> Match(Job expected)

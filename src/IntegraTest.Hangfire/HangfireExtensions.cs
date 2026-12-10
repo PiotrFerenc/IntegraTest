@@ -51,7 +51,11 @@ public static class HangfireExtensions
                         GlobalConfiguration.Configuration.UseStorage(storage));
                     s.RemoveAll<JobActivator>().AddSingleton<JobActivator>(sp =>
                         new DiJobActivator(sp.GetRequiredService<IServiceScopeFactory>()));
-                    s.RemoveAll<JobStorage>().AddSingleton(storage);
+                    // Fabryka (a nie instancja): hosted service serwera rozwiązuje JobStorage tuż przed `new BackgroundJobServer`,
+                    // którego konstruktor pobiera logger ze STATYCZNEGO LogProvider. Inna (już zwolniona) aplikacja w procesie
+                    // mogła tam zostawić AspNetCoreLogProvider z martwym LoggerFactory -> ObjectDisposedException, serwer
+                    // nie powstaje, a job zostaje w Enqueued. Wyciszamy logger dokładnie w tym momencie.
+                    s.RemoveAll<JobStorage>().AddSingleton<JobStorage>(_ => { QuietLogProvider.Apply(); return storage; });
                     s.RemoveAll<IJobFilterProvider>().AddSingleton<IJobFilterProvider>(new TestFilterProvider(tracker));
                     s.RemoveAll<HangfireTestHarness>().AddSingleton(harness);
                     if (options.StartServer) s.AddHangfireServer();
