@@ -469,12 +469,14 @@ var client = app.Factory.CreateClient(new WebApplicationFactoryClientOptions { A
 | `client.AsUser(id, roles?, claims?, name?)` / `client.AsAnonymous()` | tożsamość klienta |
 | `.WithHttpStub(h => ...)` | stuby wychodzącego HTTP (`app.Http.Calls/Requests`) |
 | `.WithSqlServerDatabase<TProgram,TCtx>(db, seed?, resetBeforeStart)` / `db.ResetAsync()` | SQL Server + reset Respawn |
+| `.WithHangfire(o => ...)` | Hangfire w testach: storage per aplikacja, bez callbacka `AddHangfire` aplikacji (`IntegraTest.Hangfire`) |
 | `.With(Step)` | własny krok |
 | `.BuildAsync()` | tworzy i startuje aplikację → `TestApp<TProgram>` |
 | `app.CreateClient()` / `app.Factory` / `app.Services` | HTTP / fabryka / DI |
 | `app.Mock<T>()` | mock lub singleton z DI |
 | `app.InScope(...)` | akcja w scope DI |
 | `app.Db<TCtx>()` | CRUD (`DbAccess<TCtx>`) |
+| `app.Hangfire()` | `WaitForIdleAsync`, `Jobs`, `Succeeded`, `Failed`, `Find<T>(...)` |
 | `DbProviders.InMemory / SqliteInMemory / SqliteFile / Custom(...)` | providery bazy |
 | `TestSession.OnStart / OnEnd / ShutdownAsync` | globalny cykl życia |
 
@@ -566,12 +568,37 @@ Co robi `WithHangfire`:
 - podmienia `JobStorage` na osobny `InMemoryStorage` **per aplikacja** (bezpieczne przy testach równoległych); własny storage: `.WithHangfire(o => o.Storage = () => ...)`,
 - śledzi wszystkie joby utworzone w aplikacji, także te kolejkowane przez inne joby i continuations,
 - wyłącza automatyczne ponowienia, więc błąd joba widać od razu (atrybut `[AutomaticRetry]` na metodzie nadal działa),
-- wycisza logi Hangfire (jego logger jest statyczny i po zwolnieniu pierwszej aplikacji psułby kolejne).
+- wycisza logi Hangfire (jego logger jest statyczny i po zwolnieniu pierwszej aplikacji psułby kolejne); robi to tuż przed startem serwera Hangfire.
 
 `app.Hangfire()`:
-- `WaitForIdleAsync(timeout?)` – czeka, aż każdy job osiągnie stan końcowy. Gdy job się nie powiódł, rzuca `HangfireJobFailedException` z typem, metodą, argumentami i stack trace'em. Po przekroczeniu czasu (domyślnie 10 s) rzuca `TimeoutException` ze stanem jobów.
+- `WaitForIdleAsync(timeout?)` – czeka, aż każdy job osiągnie stan końcowy. Gdy job się nie powiódł, rzuca `HangfireJobFailedException` z typem, metodą, argumentami i stack trace'em. Po przekroczeniu czasu (domyślnie 10 s) rzuca `TimeoutException` ze stanem jobów oraz diagnostyką storage: liczbą serwerów (z liczbą workerów i heartbeatem), długością kolejek i stanem puli wątków.
 - `Jobs`, `Succeeded`, `Failed` – lista jobów z aktualnym stanem.
 - `Find<T>(x => x.Method(args))` – joby danej metody z danymi argumentami (dowolny stan).
+
+### DbContext na SQL Server, Hangfire w pamięci
+
+Typowy układ produkcyjny (EF na SQL Server, Hangfire też w bazie) odwzoruj w testach tak: `DbContext` na prawdziwym SQL Server
+(sekcja o `IntegraTest.SqlServer`), a Hangfire na `InMemoryStorage`. Callback `AddHangfire(c => c.UseSqlServerStorage(...))` aplikacji
+nie jest wykonywany, więc Hangfire nie sięga po connection string z appsettings.
+
+```csharp
+await using var app = await TestApp.For<Program>()
+    .WithSqlServerDatabase<Program, AppDb>(Setup.Db)    // DbContext -> SQL Server (migracje FluentMigrator)
+    .WithHangfire()                                     // JobStorage -> InMemoryStorage per aplikacja
+    .BuildAsync();
+
+var title = $"kup mleko {Guid.NewGuid():N}";            // baza jest wspólna – unikalne dane
+var todo = await app.Db<AppDb>().Create(new Todo { Title = title });
+
+await app.CreateClient().PostAsync($"/todos/{todo.Id}/shout", null);
+await app.Hangfire().WaitForIdleAsync();
+
+Assert.Equal(title.ToUpperInvariant(), (await app.Db<AppDb>().Find<Todo>(todo.Id))!.Title);   // zmiana jest w SQL Server
+```
+
+Pełny test: `tests/IntegraTest.Tests/SqlServerTests.cs` (uruchamia się po ustawieniu `INTEGRATEST_SQLSERVER`).
+Storage Hangfire w SQL Server w testach jest potrzebny tylko, gdy sprawdzasz zachowanie samego storage
+(`.WithHangfire(o => o.Storage = () => new SqlServerStorage(cs))`, najlepiej osobna baza/schemat, żeby testy równoległe nie dzieliły kolejki).
 
 Uwagi:
 - Serwer Hangfire musi działać w aplikacji (`AddHangfireServer`). Jeśli aplikacja go nie rejestruje, użyj `.WithHangfire(o => o.StartServer = true)`.

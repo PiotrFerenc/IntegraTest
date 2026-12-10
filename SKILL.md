@@ -9,7 +9,7 @@ Library for ASP.NET Core integration tests on top of `WebApplicationFactory`. Ta
 
 Projects:
 - `IntegraTest` – core (`TestApp`, `TestAppBuilder`, `DbAccess`, `DbProviders`, `TestSession`, NSubstitute `WithMock`, `WithFakeAuth`/`AsUser`, `WithHttpStub`).
-- `IntegraTest.Hangfire` – `.WithHangfire()` (per-app in-memory storage, job tracking, no auto-retry); `await app.Hangfire().WaitForIdleAsync()` waits for all jobs enqueued via `IBackgroundJobClient` and throws `HangfireJobFailedException` on failure; `app.Hangfire().Find<T>(x => x.M(args))`, `.Jobs/.Succeeded/.Failed`. Needs injected `IBackgroundJobClient` (not static `BackgroundJob`), server must run in the app (`o.StartServer = true` if it doesn't).
+- `IntegraTest.Hangfire` – `.WithHangfire()` (per-app in-memory storage, job tracking, no auto-retry, the app's own `AddHangfire(...)` callback is NOT executed so e.g. `UseSqlServerStorage(appsettings cs)` never connects); `await app.Hangfire().WaitForIdleAsync()` waits for all jobs enqueued via `IBackgroundJobClient` and throws `HangfireJobFailedException` on failure; `app.Hangfire().Find<T>(x => x.M(args))`, `.Jobs/.Succeeded/.Failed`. Needs injected `IBackgroundJobClient` (not static `BackgroundJob`), server must run in the app (`o.StartServer = true` if it doesn't).
 - `IntegraTest.SqlServer` – shared SQL Server database created once + FluentMigrator migrations + Respawn reset (`SqlServerTestDatabase`, `WithSqlServerDatabase`).
 
 ## Prerequisites (check before writing tests)
@@ -92,8 +92,18 @@ Assert.Single(app.Hangfire().Find<ITodoJobs>(x => x.Shout(1)), j => j.IsSucceede
 ```
 - `WithHangfire(o => ...)`: `o.Timeout` (default 10 s), `o.Storage = () => JobStorage` (default: own `InMemoryStorage` per app, disposed with the app), `o.StartServer = true` (only if the app does not call `AddHangfireServer` itself, otherwise two servers run).
 - `app.Hangfire()`: `WaitForIdleAsync(timeout?, ct)`, `Jobs` / `Succeeded` / `Failed` (`HangfireJob`: `Id`, `State`, `Job`, `Error`, `IsSucceeded`, `IsFailed`), `Find<T>(x => x.Method(args))` (sync and `Task` overloads; matches type, method and serialized args, any state).
-- A failed job makes `WaitForIdleAsync` throw `HangfireJobFailedException` immediately (message has job, args, stack trace); timeout throws `TimeoutException` listing job states. Auto-retry is disabled in tests (a `[AutomaticRetry]` attribute on the method still applies). Hangfire logs are silenced (static logger would break after the first app is disposed).
+- A failed job makes `WaitForIdleAsync` throw `HangfireJobFailedException` immediately (message has job, args, stack trace); timeout throws `TimeoutException` listing job states. Auto-retry is disabled in tests (a `[AutomaticRetry]` attribute on the method still applies). Hangfire logs are silenced right before the server starts (static logger would break after the first app is disposed). The `TimeoutException` also lists Hangfire servers registered in the storage (with workers/heartbeat), queue lengths and thread-pool state: `Serwery w storage: 0` means the server never started.
 - Requires injected `IBackgroundJobClient`; static `BackgroundJob.*` / `RecurringJob.*` use global state and are not isolated. `Scheduled` (delayed) jobs are ignored by `WaitForIdleAsync`.
+- **App on SQL Server, Hangfire in memory** (the usual request: "DbContext on SqlServer, Hangfire on InMemory"): combine `WithSqlServerDatabase` and `WithHangfire`; the app's `UseSqlServerStorage(...)` callback is not run, so Hangfire never touches the appsettings connection string:
+```csharp
+await using var app = await Base                                  // Base = TestApp.For<Program>().WithHangfire()
+    .WithSqlServerDatabase<Program, AppDb>(Setup.Db)              // DbContext -> shared migrated SQL Server DB
+    .BuildAsync();                                                // JobStorage -> per-app InMemoryStorage (from WithHangfire)
+var todo = await app.Db<AppDb>().Create(new Todo { Title = $"x {Guid.NewGuid():N}" });   // shared DB -> unique data
+await app.CreateClient().PostAsync($"/todos/{todo.Id}/shout", null);
+await app.Hangfire().WaitForIdleAsync();
+```
+  Real SQL Server Hangfire storage in tests only when testing storage behavior itself: `o.Storage = () => new SqlServerStorage(cs)` (separate DB/schema per test run).
 
 ## Fake authentication
 ```csharp
@@ -150,7 +160,7 @@ await using var app = await Base.WithSqlServerDatabase<Program, AppDb>(Setup.Db)
 - Production-like SQL / migrations: SQL Server via `IntegraTest.SqlServer`, or `DbProviders.Custom(o => o.UseNpgsql(...), cleanup)` for others.
 
 ## Which feature for which need
-- Endpoint enqueues a Hangfire job and the test must assert its effect → `WithHangfire()` + `await app.Hangfire().WaitForIdleAsync()` before asserting.
+- Endpoint enqueues a Hangfire job and the test must assert its effect → `WithHangfire()` + `await app.Hangfire().WaitForIdleAsync()` before asserting. Add `WithHangfire()` to the base builder of all tests of that app (see Pitfalls).
 - Endpoint behind `[Authorize]` / roles / claims → `WithFakeAuth()` + `AsUser(...)`.
 - App calls an external API through `IHttpClientFactory` → `WithHttpStub`; assert with `app.Http.Calls(...)`.
 - App depends on an internal service you want to control or verify → `WithMock<T>` (NSubstitute) or `WithService<T, TFake>`.
@@ -165,6 +175,7 @@ await using var app = await Base.WithSqlServerDatabase<Program, AppDb>(Setup.Db)
 - Expecting stubs for `new HttpClient()` → only `IHttpClientFactory` clients are intercepted.
 - Using `resetBeforeStart`/`ResetAsync` in parallel test classes on the shared SQL Server DB → tests wipe each other's data.
 - Asserting on job effects right after the HTTP call without `WaitForIdleAsync()` → race with the Hangfire server.
+- App uses `AddHangfire`, but some test builders omit `WithHangfire()` → such an app leaves a disposed `LoggerFactory` in Hangfire's static `LogProvider`; the Hangfire server of a parallel test then fails in `BackgroundJobServer..ctor` (`ObjectDisposedException: LoggerFactory`), no server is registered and the job stays `Enqueued` until the timeout. Put `WithHangfire()` in the base builder of **every** test of an app that uses Hangfire.
 - `WithHangfire(o => o.StartServer = true)` in an app that already has `AddHangfireServer` → two servers.
 - Reusing a mock across tests (static) → leaked calls/`Received` counts; always `WithMock` per app.
 - `OnEnd` relies on `ProcessExit`; it is not guaranteed if the process is killed.
