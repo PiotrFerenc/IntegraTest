@@ -1,8 +1,11 @@
 using System.Net.Http.Json;
 using System.Runtime.CompilerServices;
 using FluentMigrator;
+using Hangfire;
+using Hangfire.InMemory;
 using IntegraTest.SqlServer;
 using Microsoft.Data.SqlClient;
+using Microsoft.Extensions.DependencyInjection;
 
 namespace IntegraTest.Tests;
 
@@ -94,5 +97,33 @@ public class SqlServerTests
         Assert.Equal(1, await new SqlCommand(
             $"SELECT COUNT(*) FROM sys.databases WHERE name = '{SqlServerSetup.Db.DatabaseName}'", conn)
             .ExecuteScalarAsync() is int n ? n : 0);
+    }
+
+    [SqlServerFact]
+    public async Task Hangfire_job_uses_in_memory_storage_and_writes_to_real_sql_server()
+    {
+        // DbContext -> prawdziwy SQL Server (wspólna baza z migracjami), Hangfire -> InMemoryStorage.
+        await using var app = await Base
+            .WithSqlServerDatabase<Program, AppDb>(SqlServerSetup.Db!)
+            .WithHangfire()
+            .BuildAsync();
+
+        Assert.IsType<InMemoryStorage>(app.Services.GetRequiredService<JobStorage>());
+
+        var title = $"kup mleko {Guid.NewGuid():N}";               // baza jest wspólna – unikalne dane
+        var todo = await app.Db<AppDb>().Create(new Todo { Title = title });
+
+        (await app.CreateClient().PostAsync($"/todos/{todo.Id}/shout", null)).EnsureSuccessStatusCode();
+        await app.Hangfire().WaitForIdleAsync();
+
+        Assert.Single(app.Hangfire().Find<ITodoJobs>(x => x.Shout(todo.Id)), j => j.IsSucceeded);
+        Assert.Equal(title.ToUpperInvariant(), (await app.Db<AppDb>().Find<Todo>(todo.Id))!.Title);
+
+        // dane są naprawdę w SQL Server, a nie w pamięci
+        await using var conn = new SqlConnection(SqlServerSetup.Db!.ConnectionString);
+        await conn.OpenAsync();
+        var cmd = new SqlCommand("SELECT Title FROM Todos WHERE Id = @id", conn);
+        cmd.Parameters.AddWithValue("@id", todo.Id);
+        Assert.Equal(title.ToUpperInvariant(), (string?)await cmd.ExecuteScalarAsync());
     }
 }
