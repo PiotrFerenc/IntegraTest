@@ -1,0 +1,12 @@
+<Solution>
+  <Folder Name="/samples/">
+    <Project Path="samples/SampleApi/SampleApi.csproj" />
+  </Folder>
+  <Folder Name="/src/">
+    <Project Path="src/IntegraTest.SqlServer/IntegraTest.SqlServer.csproj" />
+    <Project Path="src/IntegraTest/IntegraTest.csproj" />
+  </Folder>
+  <Folder Name="/tests/">
+    <Project Path="tests/IntegraTest.Tests/IntegraTest.Tests.csproj" />
+  </Folder>
+</Solution>

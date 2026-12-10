@@ -1,0 +1,141 @@
+---
+name: integratest
+description: Write ASP.NET Core integration tests with the IntegraTest library (WebApplicationFactory wrapper). Use when asked to create, extend or fix integration tests in a .NET project that references IntegraTest — replacing/mocking services (NSubstitute), swapping a DbContext for InMemory/SQLite/SQL Server, seeding and asserting data via CRUD helpers, running tests in parallel, faking authentication/roles (`WithFakeAuth`, `AsUser`), stubbing outgoing HTTP calls (`WithHttpStub`), adding global before-all/after-all hooks, or using a shared SQL Server database with FluentMigrator migrations and Respawn data reset.
+---
+
+# IntegraTest – agent guide
+
+Library for ASP.NET Core integration tests on top of `WebApplicationFactory`. Target `net10.0`, framework-agnostic core (examples use xUnit). Full docs with all examples: `README.md`.
+
+Projects:
+- `IntegraTest` – core (`TestApp`, `TestAppBuilder`, `DbAccess`, `DbProviders`, `TestSession`, NSubstitute `WithMock`, `WithFakeAuth`/`AsUser`, `WithHttpStub`).
+- `IntegraTest.SqlServer` – shared SQL Server database created once + FluentMigrator migrations + Respawn reset (`SqlServerTestDatabase`, `WithSqlServerDatabase`).
+
+## Prerequisites (check before writing tests)
+1. The app under test exposes its entry point: `public partial class Program;` at the end of `Program.cs`.
+2. Test project references `IntegraTest` (and `IntegraTest.SqlServer` if needed) and the app project.
+3. EF / Mvc.Testing package versions match the .NET version (10.0.x for net10.0).
+
+## Core rules
+- Builder is **immutable**: every `With*` returns a new builder. Put shared config in a `static readonly TestAppBuilder<Program> Base`, add per-test config on top.
+- One `BuildAsync()` = one isolated host + one isolated DB (unique InMemory name / own SQLite connection). Always `await using var app = ...` so resources are disposed.
+- Never share `TestApp` instances between parallel tests.
+- Mocks via `WithMock<T>` are created **per app**; get them with `app.Mock<T>()`. Don't create mocks in static fields.
+- `WithService*`/`WithMock` remove existing registrations of that type first, and run after the app's own registrations.
+
+## Standard test skeleton
+```csharp
+private static readonly TestAppBuilder<Program> Base = TestApp.For<Program>()
+    .WithEnvironment("Testing");
+
+[Fact]
+public async Task Post_creates_todo()
+{
+    await using var app = await Base
+        .WithMock<IClock>(c => c.Now.Returns(new DateTime(2030, 1, 1)))
+        .WithInMemoryDatabase<AppDb>()                       // or WithSqliteDatabase / WithDatabase(provider)
+        .BuildAsync();
+
+    // arrange
+    await app.Db<AppDb>().Seed(new Todo { Title = "existing" });
+
+    // act
+    var res = await app.CreateClient().PostAsJsonAsync("/todos", new TodoDto("new"));
+
+    // assert
+    res.EnsureSuccessStatusCode();
+    Assert.Equal(2, await app.Db<AppDb>().Count<Todo>());
+}
+```
+
+## API cheat sheet
+Builder (`TestApp.For<TProgram>()`):
+- `.WithEnvironment(name)`, `.WithSetting(key, value)`, `.ConfigureServices(s => ...)`
+- `.WithService<T>(instance)`, `.WithService<T>(sp => ..., lifetime)`, `.WithService<T, TImpl>(lifetime)`
+- `.WithMock<T>(setup?)` – NSubstitute substitute per app
+- `.WithDatabase<TCtx>(provider?, seed?, ensureCreated = true)`; shortcuts `.WithInMemoryDatabase<TCtx>(seed?)`, `.WithSqliteDatabase<TCtx>(seed?)`
+- `.WithFakeAuth(replaceExistingSchemes = true)` – fake authentication; identity set per client with `client.AsUser(id, roles?, claims?, name?)` / `client.AsAnonymous()`
+- `.WithHttpStub(h => ...)` – stubs for outgoing `IHttpClientFactory` calls (can be called repeatedly; rules accumulate)
+- `.WithSqlServerDatabase<TProgram, TCtx>(db, seed?, resetBeforeStart = false)` – extension from `IntegraTest.SqlServer`
+- `.With(Step)` – custom step returning `StepResult(Services, Host, AfterStart, Resource)`
+- `.BuildAsync()` → `TestApp<TProgram>`
+
+App: `CreateClient()`, `Factory`, `Services`, `Mock<T>()`, `Http` (stubs + recorded requests), `InScope(sp => ...)`, `Db<TCtx>()`.
+
+`DbAccess<TCtx>` (each call uses a fresh DI scope): `Create`, `CreateMany`, `Seed(params object[])`, `Find<T>(keys)`, `All<T>()`, `Query<T,R>(q => ...)`, `Count<T>(filter?)`, `Exists<T>(filter)`, `Update(entity)`, `Update<T>(key, mutate)`, `Delete(entity)`, `DeleteByKey<T>(keys)`, `Clear<T>()`, escape hatches `Use(ctx => ...)` and `Commit(ctx => ...)` (runs SaveChanges).
+
+DB providers: `DbProviders.InMemory`, `SqliteInMemory`, `SqliteFile`, `Custom(configure, cleanup?)`. A `DbProvider` is `string uniqueName -> DbSession`.
+
+## Fake authentication
+```csharp
+await using var app = await Base.WithFakeAuth().BuildAsync();   // replaces ALL existing auth schemes by default
+var anon  = app.CreateClient();                                  // 401 on [Authorize]
+var admin = app.CreateClient().AsUser("1", roles: ["Admin"], name: "Ala", claims: new Dictionary<string,string>{["tenant"]="acme"});
+client.AsAnonymous();                                            // drop identity
+```
+Identity is sent in `X-Test-*` headers set per client; always call `WithFakeAuth()` on the builder, otherwise `AsUser` does nothing.
+
+## Outgoing HTTP stubs
+```csharp
+.WithHttpStub(h =>
+{
+    h.Get("https://api.x.test/rate").ReturnsJson(new { rate = 4.2 });
+    h.Post("https://api.x.test/pay/*").Returns(HttpStatusCode.Created, "{}", "application/json");
+    h.Get("https://api.x.test/down").Fails();
+})
+app.Http.Calls(HttpMethod.Get, "https://api.x.test/rate");   // verify
+app.Http.Requests;                                           // all recorded requests (Method, Uri, Body, Headers)
+```
+Replaces handlers of every `IHttpClientFactory` client; an unmatched request throws with the list of stubs (no accidental network). Last matching rule wins; trailing `*` = prefix; query ignored unless in the pattern. Does not cover `new HttpClient()` inside the app.
+
+## Global before-all / after-all
+Register once, as early as possible, in a `[ModuleInitializer]`:
+```csharp
+TestSession.OnStart(async () => { /* once, before first test */ });
+TestSession.OnEnd(async () => { /* once, after last test, reverse registration order */ });
+```
+`OnStart` runs lazily on the first `BuildAsync()` (parallel tests wait). Calling `OnStart` after the session started throws. `OnEnd` runs on process exit or `TestSession.ShutdownAsync()`.
+
+## SQL Server + FluentMigrator (shared DB, created once)
+```csharp
+[ModuleInitializer]
+internal static void Init() =>
+    Setup.Db = SqlServerTestDatabase.Register(new SqlServerTestDatabaseOptions
+    {
+        ServerConnectionString = "Server=...;User Id=sa;Password=...;TrustServerCertificate=true",
+        MigrationAssemblies = [typeof(SomeMigration).Assembly],
+        // DatabaseName, DropOnEnd, ConfigureRunner are optional
+    });
+
+await using var app = await Base.WithSqlServerDatabase<Program, AppDb>(Setup.Db).BuildAsync();
+```
+- DB is created and migrated **once** per process, dropped at the end (`DropOnEnd`), and **shared** by all tests → use unique data per test or `Db<T>().Clear<T>()`; never assume an empty table in parallel tests.
+- `EnsureCreated` is disabled for it; schema comes from migrations. The EF model must match the migrations.
+- Needs CREATE/DROP DATABASE permissions. Database name: letters, digits, `_` only.
+- `await Setup.Db.ResetAsync()` (Respawn) wipes all data but keeps schema and `VersionInfo`; `WithSqlServerDatabase(db, resetBeforeStart: true)` resets before the seed. Reset is **not parallel-safe** on the shared DB → put such test classes in one `[Collection("sql")]`.
+- Repo tests for it run only when env `INTEGRATEST_SQLSERVER` (server connection string) is set.
+
+## Choosing a DB provider
+- Fast logic tests, no relational behavior: `InMemory` (no constraints/transactions!).
+- Relational behavior (FKs, unique, SQL translation): `SqliteInMemory`.
+- Production-like SQL / migrations: SQL Server via `IntegraTest.SqlServer`, or `DbProviders.Custom(o => o.UseNpgsql(...), cleanup)` for others.
+
+## Which feature for which need
+- Endpoint behind `[Authorize]` / roles / claims → `WithFakeAuth()` + `AsUser(...)`.
+- App calls an external API through `IHttpClientFactory` → `WithHttpStub`; assert with `app.Http.Calls(...)`.
+- App depends on an internal service you want to control or verify → `WithMock<T>` (NSubstitute) or `WithService<T, TFake>`.
+- Need a clean DB state per test on shared SQL Server → `resetBeforeStart: true` + sequential `[Collection]`; otherwise unique data per test.
+
+## Pitfalls
+- Forgetting `public partial class Program;` → `WebApplicationFactory` can't find the entry point.
+- Using `ensureCreated: true` with migrated schemas (SQL Server) → conflicts; use `ensureCreated: false` (done by `WithSqlServerDatabase`).
+- Asserting on entities returned by the app via the same tracked instance: `DbAccess` reads in a fresh scope, so re-read with `Find`/`All` after the act step.
+- Shared SQL Server DB + parallel tests asserting `Count == N` → flaky; filter by test-specific data.
+- Calling `AsUser` without `WithFakeAuth()` on the builder → requests stay anonymous/401.
+- Expecting stubs for `new HttpClient()` → only `IHttpClientFactory` clients are intercepted.
+- Using `resetBeforeStart`/`ResetAsync` in parallel test classes on the shared SQL Server DB → tests wipe each other's data.
+- Reusing a mock across tests (static) → leaked calls/`Received` counts; always `WithMock` per app.
+- `OnEnd` relies on `ProcessExit`; it is not guaranteed if the process is killed.
+
+## Verify
+Run `dotnet test` from the repo root (SQL Server tests are skipped unless `INTEGRATEST_SQLSERVER` is set).
