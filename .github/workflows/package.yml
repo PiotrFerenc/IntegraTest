@@ -1,9 +1,10 @@
 name: Package source
 
-# Pakuje kod źródłowy do archiwum zip (bez kompilacji, bez restore).
+# Pakuje kod źródłowy do archiwum zip (bez kompilacji, bez restore) po każdym pushu.
+# Push na main publikuje zip w release "latest"; tag v* tworzy release z wersją.
 on:
   push:
-    branches: [main]
+    branches: ['**']
     tags: ['v*']
   pull_request:
   workflow_dispatch:
@@ -36,17 +37,31 @@ jobs:
           if-no-files-found: error
 
   release:
-    # Przy tagu v* dołącza zip do GitHub Release.
-    if: startsWith(github.ref, 'refs/tags/v')
+    # main -> ruchomy release "latest" (nadpisywany po każdym pushu); tag v* -> osobny release z wersją.
+    if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
     needs: package
     runs-on: ubuntu-latest
     permissions:
       contents: write
+    concurrency:
+      group: release-${{ github.ref }}
+      cancel-in-progress: false
     steps:
       - uses: actions/download-artifact@v4
         with:
           name: ${{ needs.package.outputs.archive }}
+
       - name: Publish release
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release create "$GITHUB_REF_NAME" "${{ needs.package.outputs.archive }}" --repo "$GITHUB_REPOSITORY" --title "$GITHUB_REF_NAME" --generate-notes
+          ARCHIVE: ${{ needs.package.outputs.archive }}
+        run: |
+          if [[ "$GITHUB_REF_TYPE" == "tag" ]]; then
+            gh release create "$GITHUB_REF_NAME" "$ARCHIVE" --repo "$GITHUB_REPOSITORY" \
+              --title "$GITHUB_REF_NAME" --generate-notes
+          else
+            gh release delete latest --repo "$GITHUB_REPOSITORY" --cleanup-tag --yes || true
+            gh release create latest "$ARCHIVE" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
+              --prerelease --title "Latest (${GITHUB_SHA::7})" \
+              --notes "Automatyczny zip kodu źródłowego (bez kompilacji) z commita ${GITHUB_SHA}."
+          fi
