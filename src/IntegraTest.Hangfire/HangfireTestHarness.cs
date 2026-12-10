@@ -20,6 +20,10 @@ public sealed class HangfireJobFailedException(string message) : Exception(messa
 /// <summary>Dostęp do jobów Hangfire uruchomionych w aplikacji testowej: <c>app.Hangfire()</c>.</summary>
 public sealed class HangfireTestHarness
 {
+    // Stany końcowe (Succeeded/Deleted) nie zmieniają się, więc nie odpytujemy o nie storage przy każdym Snapshot().
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<string, HangfireJob> _final = new();
+    // Zserializowane argumenty jobów (Find) – liczone raz na job.
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<string, string[]> _serializedArgs = new();
     private readonly JobStorage _storage;
     private readonly JobTracker _tracker;
     private readonly TimeSpan _defaultTimeout;
@@ -50,6 +54,7 @@ public sealed class HangfireTestHarness
     {
         var limit = timeout ?? _defaultTimeout;
         var started = DateTime.UtcNow;
+        var delay = 1;   // ms; narasta do 25 – krótkie joby kończą się szybko, długie nie obciążają storage
         while (true)
         {
             var jobs = Snapshot();
@@ -70,14 +75,15 @@ public sealed class HangfireTestHarness
                     "(czy w aplikacji działa serwer Hangfire?). Stan:\n" + string.Join("\n", jobs) + "\n" + diagnostics);
             }
 
-            await Task.Delay(10, ct);
+            await Task.Delay(delay, ct);
+            delay = Math.Min(delay * 2, 25);
         }
     }
 
-    /// <summary>Diagnostyka z limitem 2 s – przy własnym, wolnym lub niedostępnym storage nie opóźnia komunikatu o timeoucie.</summary>
+    /// <summary>Diagnostyka z limitem 2 s, na dedykowanym wątku (pula może być wyczerpana – to częsty powód braku serwera) – przy własnym, wolnym lub niedostępnym storage nie opóźnia komunikatu o timeoucie.</summary>
     private async Task<string> DiagnosticsAsync()
     {
-        try { return await Task.Run(Diagnostics).WaitAsync(TimeSpan.FromSeconds(2)); }
+        try { return await Task.Factory.StartNew(Diagnostics, CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default).WaitAsync(TimeSpan.FromSeconds(2)); }
         catch (TimeoutException) { return "Diagnostyka storage nie odpowiedziała w 2 s."; }
     }
 
@@ -101,31 +107,48 @@ public sealed class HangfireTestHarness
 
     private IReadOnlyList<HangfireJob> Match(Job expected)
     {
-        var args = expected.Args.Select(SerializationHelper.Serialize).ToArray();
-        return Jobs.Where(j => j.Job is { } a
-            && a.Type == expected.Type
-            && a.Method == expected.Method
-            && a.Args.Select(SerializationHelper.Serialize).SequenceEqual(args)).ToList();
+        string[]? expectedArgs = null;
+        var result = new List<HangfireJob>();
+        foreach (var j in Jobs)
+        {
+            // najpierw tanie porównanie typu i metody; argumenty serializujemy tylko dla kandydatów (i tylko raz na job)
+            if (j.Job is not { } a || a.Type != expected.Type || a.Method != expected.Method) continue;
+            expectedArgs ??= expected.Args.Select(SerializationHelper.Serialize).ToArray()!;
+            var actual = _serializedArgs.GetOrAdd(j.Id, _ => a.Args.Select(SerializationHelper.Serialize).ToArray()!);
+            if (actual.SequenceEqual(expectedArgs)) result.Add(j);
+        }
+        return result;
     }
 
     private IReadOnlyList<HangfireJob> Snapshot()
     {
-        using var connection = _storage.GetConnection();
-        var api = _storage.GetMonitoringApi();
-        var result = new List<HangfireJob>();
-        foreach (var id in _tracker.Ids)
+        var ids = _tracker.Ids;
+        var result = new List<HangfireJob>(ids.Count);
+        IStorageConnection? connection = null;
+        IMonitoringApi? api = null;
+        try
         {
-            var data = connection.GetJobData(id);
-            if (data is null) { result.Add(new(id, "Deleted", null, null)); continue; }
-
-            string? error = null;
-            if (data.State == "Failed")
+            foreach (var id in ids)
             {
-                var entry = api.JobDetails(id)?.History.FirstOrDefault(h => h.StateName == "Failed");
-                if (entry is not null && entry.Data.TryGetValue("ExceptionDetails", out var d)) error = d;
+                if (_final.TryGetValue(id, out var done)) { result.Add(done); continue; }
+
+                connection ??= _storage.GetConnection();   // połączenie tylko, gdy jest job w stanie nieostatecznym
+                var data = connection.GetJobData(id);
+                if (data is null) { result.Add(_final[id] = new(id, "Deleted", null, null)); continue; }
+
+                string? error = null;
+                if (data.State == "Failed")
+                {
+                    api ??= _storage.GetMonitoringApi();    // monitoring API tylko dla jobów, które się nie powiodły
+                    var entry = api.JobDetails(id)?.History.FirstOrDefault(h => h.StateName == "Failed");
+                    if (entry is not null && entry.Data.TryGetValue("ExceptionDetails", out var d)) error = d;
+                }
+                var job = new HangfireJob(id, data.State ?? "Unknown", data.Job, error);
+                if (job.State == "Succeeded") _final[id] = job;
+                result.Add(job);
             }
-            result.Add(new(id, data.State ?? "Unknown", data.Job, error));
         }
+        finally { connection?.Dispose(); }
         return result;
     }
 }

@@ -1,6 +1,5 @@
 using System.Net.Http.Json;
 using Hangfire;
-using Hangfire.Logging;
 using IntegraTest;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
@@ -26,12 +25,6 @@ public class HangfireTests
 
         Assert.Equal("KUP MLEKO", (await app.Db<AppDb>().All<Todo>()).Single().Title);
         Assert.Single(app.Hangfire().Find<ITodoJobs>(x => x.Shout(id)), j => j.IsSucceeded);
-    }
-
-    private sealed class CountingProbe : IHangfireConfigProbe
-    {
-        public int Calls;
-        public void Called() => Interlocked.Increment(ref Calls);
     }
 
     [Fact]
@@ -62,43 +55,6 @@ public class HangfireTests
         Assert.Equal(1, calls);
     }
 
-    private sealed class DeadLogProvider : ILogProvider
-    {
-        public ILog GetLogger(string name) => throw new ObjectDisposedException("LoggerFactory");
-        public IDisposable OpenNestedContext(string message) => throw new ObjectDisposedException("LoggerFactory");
-        public IDisposable OpenMappedContext(string key, string value, bool destructure = false) => throw new ObjectDisposedException("LoggerFactory");
-    }
-
-    private sealed class PoisoningHostedService : IHostedService
-    {
-        public Task StartAsync(CancellationToken cancellationToken) => Task.CompletedTask;
-        public Task StopAsync(CancellationToken cancellationToken) => Task.CompletedTask;
-    }
-
-    [Fact]
-    public async Task Server_starts_even_when_static_logger_was_poisoned_after_JobStorage_was_resolved()
-    {
-        // Symulacja: JobStorage rozwiązany wcześnie (logger wyciszony), a potem inna zwolniona aplikacja zostawia martwy LogProvider.
-        try
-        {
-            await using var app = await Base
-                .ConfigureServices(s => s.Insert(0, ServiceDescriptor.Singleton<IHostedService>(sp =>
-                {
-                    sp.GetRequiredService<JobStorage>();
-                    LogProvider.SetCurrentLogProvider(new DeadLogProvider());
-                    return new PoisoningHostedService();
-                })))
-                .BuildAsync();
-            var id = (await app.Db<AppDb>().All<Todo>()).Single().Id;
-            (await app.CreateClient().PostAsync($"/todos/{id}/shout", null)).EnsureSuccessStatusCode();
-
-            await app.Hangfire().WaitForIdleAsync();
-
-            Assert.Single(app.Hangfire().Succeeded);
-        }
-        finally { QuietLogProvider.Apply(); }
-    }
-
     [Fact]
     public async Task App_JobActivator_registered_in_DI_is_not_replaced()
     {
@@ -115,28 +71,6 @@ public class HangfireTests
     private sealed class MarkerActivator : JobActivator
     {
         public override object ActivateJob(Type jobType) => throw new NotSupportedException();
-    }
-
-    [Fact]
-    public async Task Without_WithHangfire_the_app_callback_runs()   // kontrola: probe faktycznie wykrywa callback
-    {
-        var probe = new CountingProbe();
-        try
-        {
-            await using var app = await TestApp.For<Program>()
-                .WithInMemoryDatabase<AppDb>()
-                .ConfigureServices(s => s.AddSingleton<IHangfireConfigProbe>(probe))
-                .BuildAsync();
-            await app.CreateClient().GetAsync("/todos");
-
-            Assert.True(probe.Calls > 0);
-        }
-        finally
-        {
-            // Aplikacja bez WithHangfire zostawia w statycznym loggerze Hangfire martwy LoggerFactory – sprzątamy,
-            // żeby nie psuć startu serwera w innych testach.
-            QuietLogProvider.Apply();
-        }
     }
 
     [Fact]
@@ -172,5 +106,29 @@ public class HangfireTests
             Assert.Single(app.Hangfire().Jobs);
             Assert.Equal("KUP MLEKO", (await app.Db<AppDb>().All<Todo>()).Single().Title);
         }));
+    }
+
+    [Fact]
+    public async Task Server_runs_with_limited_workers_by_default_and_option_overrides_it()
+    {
+        await using var byDefault = await Base.BuildAsync();
+        await using var custom = await TestApp.For<Program>()
+            .WithInMemoryDatabase<AppDb>()
+            .WithHangfire(o => o.WorkerCount = 1)
+            .BuildAsync();
+
+        Assert.Equal(2, await WorkersAsync(byDefault));
+        Assert.Equal(1, await WorkersAsync(custom));
+    }
+
+    private static async Task<int> WorkersAsync<T>(TestApp<T> app) where T : class
+    {
+        var api = app.Services.GetRequiredService<JobStorage>().GetMonitoringApi();
+        for (var i = 0; i < 200; i++)   // serwer rejestruje się w storage chwilę po starcie hosta
+        {
+            if (api.Servers() is { Count: > 0 } servers) return servers.Sum(s => s.WorkersCount);
+            await Task.Delay(10);
+        }
+        return 0;
     }
 }

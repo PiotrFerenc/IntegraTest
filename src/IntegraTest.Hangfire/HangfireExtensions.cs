@@ -26,7 +26,22 @@ public sealed class HangfireTestOptions
     /// Callback <c>AddHangfire(...)</c> aplikacji NIE jest wykonywany (zwykle wybiera storage z appsettings), więc ustawienia,
     /// które mają obowiązywać także w testach, podaj tutaj. Nie wywołuj tu <c>UseStorage</c> – storage to <see cref="Storage"/>.
     /// </summary>
+    /// <remarks>
+    /// Konfiguracja Hangfire jest statyczna (współdzielona przez równoległe aplikacje w procesie), więc ten callback
+    /// wykonuje się na każdą aplikację na tym samym globalnym obiekcie. Ustawienia muszą być idempotentne – np. filtr
+    /// dodawaj tylko, jeśli go jeszcze nie ma w <c>GlobalJobFilters.Filters</c>, inaczej będą się kumulować.
+    /// </remarks>
     public Action<IGlobalConfiguration>? Configure { get; set; }
+
+    /// <summary>
+    /// Liczba workerów serwera Hangfire na aplikację (domyślnie 2; Hangfire domyślnie startuje ok. 20 dedykowanych wątków
+    /// na każdą aplikację testową, co przy wielu równoległych aplikacjach tylko wydłuża start i zwalnianie).
+    /// Nie działa, gdy aplikacja przekazuje własne opcje do <c>AddHangfireServer(o =&gt; ...)</c> – wtedy obowiązują jej opcje.
+    /// </summary>
+    public int WorkerCount { get; set; } = 2;
+
+    /// <summary>Interwał odpytywania o joby zaplanowane (<c>BackgroundJobServerOptions.SchedulePollingInterval</c>); null = domyślny Hangfire.</summary>
+    public TimeSpan? SchedulePollingInterval { get; set; }
 }
 
 public static class HangfireExtensions
@@ -71,6 +86,7 @@ public static class HangfireExtensions
                     s.RemoveAll<JobStorage>().AddSingleton<JobStorage>(_ => { QuietLogProvider.Apply(); return storage; });
                     s.RemoveAll<IJobFilterProvider>().AddSingleton<IJobFilterProvider>(new TestFilterProvider(tracker));
                     s.RemoveAll<HangfireTestHarness>().AddSingleton(harness);
+                    ConfigureServerOptions(s, options);
                     if (options.StartServer) s.AddHangfireServer();
                     MuteLoggerAroundServerStart(s);
                 },
@@ -93,7 +109,8 @@ public static class HangfireExtensions
         for (var i = 0; i < s.Count; i++)
         {
             var d = s[i];
-            if (d.ServiceType != typeof(IHostedService) || d.ImplementationInstance is not null) continue;
+            // Tylko hosted service zarejestrowany przez Hangfire (AddHangfireServer) – reszta aplikacji zostaje nietknięta.
+            if (d.ServiceType != typeof(IHostedService) || d.ImplementationInstance is not null || !IsRegisteredByHangfire(d)) continue;
 
             Func<IServiceProvider, object>? create = d.ImplementationFactory;
             if (create is null && d.ImplementationType is { } type)
@@ -110,6 +127,19 @@ public static class HangfireExtensions
                     : instance;
             }, d.Lifetime);
         }
+    }
+
+    /// <summary>
+    /// Serwer Hangfire pobiera <c>BackgroundJobServerOptions</c> z DI (gdy aplikacja woła <c>AddHangfireServer()</c> bez własnych opcji).
+    /// Ograniczamy liczbę workerów (domyślnie ok. 20 wątków na aplikację); opcje zarejestrowane przez aplikację zostają, zmieniamy tylko te wartości.
+    /// </summary>
+    private static void ConfigureServerOptions(IServiceCollection s, HangfireTestOptions options)
+    {
+        var existing = s.LastOrDefault(d => d.ServiceType == typeof(BackgroundJobServerOptions))?.ImplementationInstance as BackgroundJobServerOptions;
+        var serverOptions = existing ?? new BackgroundJobServerOptions();
+        serverOptions.WorkerCount = options.WorkerCount;
+        if (options.SchedulePollingInterval is { } interval) serverOptions.SchedulePollingInterval = interval;
+        if (existing is null) s.AddSingleton(serverOptions);
     }
 
     private static bool IsRegisteredByHangfire(ServiceDescriptor d)

@@ -1,3 +1,5 @@
+using System.Linq.Expressions;
+using System.Reflection;
 using Hangfire.Logging;
 
 namespace IntegraTest;
@@ -11,7 +13,27 @@ internal sealed class QuietLogProvider : ILogProvider
 {
     public static readonly QuietLogProvider Instance = new();
 
-    public static void Apply() => LogProvider.SetCurrentLogProvider(Instance);
+    // Hangfire nie udostępnia publicznie bieżącego providera; czytamy jego prywatne pole skompilowanym delegatem
+    // (jednorazowy koszt). Gdyby pole zniknęło w nowszej wersji, wracamy do bezwarunkowego zapisu.
+    private static readonly Func<ILogProvider?>? ReadCurrent = CreateReader();
+
+    private static Func<ILogProvider?>? CreateReader()
+    {
+        try
+        {
+            var field = typeof(LogProvider).GetField("_currentLogProvider", BindingFlags.Static | BindingFlags.NonPublic);
+            if (field is null || !typeof(ILogProvider).IsAssignableFrom(field.FieldType)) return null;
+            return Expression.Lambda<Func<ILogProvider?>>(Expression.Convert(Expression.Field(null, field), typeof(ILogProvider))).Compile();
+        }
+        catch { return null; }
+    }
+
+    /// <summary>Idempotentne: gdy wyciszony provider jest już ustawiony, tylko odczyt (bez zapisu i zdarzenia zmiany providera).</summary>
+    public static void Apply()
+    {
+        if (ReadCurrent is not null && ReferenceEquals(ReadCurrent(), Instance)) return;
+        LogProvider.SetCurrentLogProvider(Instance);
+    }
 
     public ILog GetLogger(string name) => QuietLog.Instance;
 
